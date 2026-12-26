@@ -30,12 +30,16 @@ jobs:
           const button = (p, name) => p.getByRole('button', { name, exact: true });
           const visible = (p,t) => expect(p.getByText(t,{exact:false}).first()).toBeVisible({timeout:30000});
           async function go(p,path) {
-            const response = await p.goto(base+path, {waitUntil:'domcontentloaded',timeout:60000});
+            const response = await p.goto(base+path, {waitUntil:'networkidle',timeout:60000});
             if (!response?.ok()) throw new Error(path+' HTTP '+response?.status());
           }
           async function reset(p) {
             await go(p,'/demo');
+            await button(p,'Reset the data and start').waitFor({state:'visible'});
+            const reply = p.waitForResponse(r => r.url().endsWith('/api/guide') && r.request().method()==='POST', {timeout:30000});
             await button(p,'Reset the data and start').click();
+            const res = await reply;
+            if (!res.ok()) throw new Error('Guide reset HTTP '+res.status()+': '+(await res.text()).slice(0,500));
             await expect(p).toHaveURL(/RF-2048/, {timeout:30000});
             await visible(p,'This refund cannot run yet');
             await expect(button(p,'Approve refund')).toBeDisabled();
@@ -44,7 +48,9 @@ jobs:
           try {
             a=await open(dirs[0]); b=await open(dirs[1]);
             let pa=a.pages()[0], pb=b.pages()[0];
+            console.log('Starting profile A');
             await reset(pa);
+            console.log('Starting profile B');
             await reset(pb);
             await visible(pa,'Simulated agent: no Claude key');
             await visible(pa,'Demo with invented data. No real money moves.');
