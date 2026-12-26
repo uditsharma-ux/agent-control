@@ -1,0 +1,115 @@
+name: Deployed sandbox verification
+on:
+  push:
+    paths:
+      - '.github/workflows/deployed-check.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  production-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - name: Test production visitor profiles and accessibility
+        run: |
+          node --input-type=module <<'JS'
+          import { chromium, expect } from '@playwright/test';
+          import { AxeBuilder } from '@axe-core/playwright';
+          import { mkdtemp, rm } from 'node:fs/promises';
+          import { tmpdir } from 'node:os';
+          import { join } from 'node:path';
+          const base = 'https://agent-control-jet.vercel.app';
+          const dirs = await Promise.all(['a','b'].map(x => mkdtemp(join(tmpdir(), 'agent-control-'+x+'-'))));
+          const open = dir => chromium.launchPersistentContext(dir, { viewport: { width: 1440, height: 900 }, reducedMotion: 'reduce' });
+          const button = (p, name) => p.getByRole('button', { name, exact: true });
+          const visible = (p,t) => expect(p.getByText(t,{exact:false}).first()).toBeVisible({timeout:30000});
+          async function go(p,path) {
+            const response = await p.goto(base+path, {waitUntil:'domcontentloaded',timeout:60000});
+            if (!response?.ok()) throw new Error(path+' HTTP '+response?.status());
+          }
+          async function reset(p) {
+            await go(p,'/demo');
+            await button(p,'Reset the data and start').click();
+            await expect(p).toHaveURL(/RF-2048/, {timeout:30000});
+            await visible(p,'This refund cannot run yet');
+            await expect(button(p,'Approve refund')).toBeDisabled();
+          }
+          let a,b;
+          try {
+            a=await open(dirs[0]); b=await open(dirs[1]);
+            let pa=a.pages()[0], pb=b.pages()[0];
+            await reset(pa);
+            await reset(pb);
+            await visible(pa,'Simulated agent: no Claude key');
+            await visible(pa,'Demo with invented data. No real money moves.');
+            await visible(pa,'This copy is yours and expires after a day without use.');
+            console.log('PASS: production sandbox disclosure and visitor database');
+            await button(pa,'Request evidence').click();
+            await button(pa,'Send evidence request').click();
+            await button(pa,'Photo of damage').click();
+            await button(pa,'Yes, it does').click();
+            await visible(pa,'A person confirmed the photo shows the problem');
+            await button(pa,'Modify amount').click();
+            await pa.getByLabel('New amount in rupees').fill('6499');
+            await button(pa,'Save corrected amount').click();
+            await visible(pa,'Every policy check passed');
+            await button(pa,'Approve refund').click();
+            await button(pa,'Approve ₹6,499').click();
+            await visible(pa,'₹6,499 refunded by Meera Nair');
+            await visible(pa,'Step 8 of 8');
+            console.log('PASS: full blocked → evidence → corrected → simulated approval flow');
+            await go(pb,'/cases/RF-2048');
+            await visible(pb,'This refund cannot run yet');
+            await expect(button(pb,'Approve refund')).toBeDisabled();
+            await expect(pb.getByText('₹6,499 refunded by Meera Nair')).toHaveCount(0);
+            console.log('PASS: distinct browser profiles; A approval did not change B');
+            await a.close(); a=undefined;
+            a=await open(dirs[0]); pa=a.pages()[0];
+            await go(pa,'/cases/RF-2048');
+            await visible(pa,'₹6,499 refunded by Meera Nair');
+            await go(pa,'/audit?q=RF-2048');
+            await expect(pa.getByRole('cell',{name:/Simulated refund recorded/})).toBeVisible();
+            await pa.getByRole('link',{name:/Reconstruct RF-2048/}).click();
+            await expect(pa.getByRole('heading',{name:'Agent replay'})).toBeVisible();
+            await button(pa,'Step through from the start').click();
+            await button(pa,'Next step').click();
+            await visible(pa,'Step 2 of');
+            await button(pa,'Show all').click();
+            console.log('PASS: approval and audit persist after closing and reopening the same browser profile; replay works');
+            await button(pb,'Request evidence').click();
+            await button(pb,'Send evidence request').click();
+            await button(pb,'Photo of damage').waitFor({state:'visible',timeout:30000});
+            await reset(pa);
+            await go(pb,'/cases/RF-2048');
+            await expect(button(pb,'Photo of damage')).toBeVisible();
+            await expect(button(pa,'Approve refund')).toBeDisabled();
+            console.log('PASS: A reset restored original case without resetting B evidence request');
+            const sizes={desktop:{width:1440,height:900},tablet:{width:834,height:1112},phone:{width:390,height:844}};
+            const paths=['/','/queue','/cases/RF-2048','/cases/RF-2048/replay','/lab','/policy','/audit','/demo'];
+            const problems=[];
+            for (const [size,viewport] of Object.entries(sizes)) {
+              await pa.setViewportSize(viewport);
+              for (const path of paths) {
+                await go(pa,path);
+                const width=await pa.evaluate(()=>document.documentElement.scrollWidth);
+                if(width>viewport.width) problems.push(size+' '+path+': horizontal overflow '+width);
+                const {violations}=await new AxeBuilder({page:pa}).analyze();
+                for(const v of violations.filter(v=>v.impact==='serious'||v.impact==='critical')) {
+                  problems.push(size+' '+path+': '+v.id+' '+v.nodes.slice(0,3).map(n=>n.target.join(' ')).join(' | '));
+                }
+              }
+              console.log('Scanned '+size+': '+paths.length+' pages (horizontal scrolling and axe serious/critical violations)');
+            }
+            expect(problems).toEqual([]);
+            console.log('PASS: 24 production responsive/accessibility page checks');
+          } finally {
+            await Promise.allSettled([a?.close(),b?.close()]);
+            await Promise.allSettled(dirs.map(d=>rm(d,{recursive:true,force:true})));
+          }
+          JS
